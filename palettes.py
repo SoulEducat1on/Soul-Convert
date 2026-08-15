@@ -93,6 +93,8 @@ PALETTES = [
 PALETTE_NAMES = [name for name, _ in PALETTES]
 
 
+#test
+
 def get_palette(name):
     import numpy as np
     for n, colors in PALETTES:

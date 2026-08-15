@@ -125,6 +125,8 @@ def fs_dither(arr: np.ndarray, pal: np.ndarray, strength: float) -> np.ndarray:
     return arr
 
 
+
+
 def convert(image: Image.Image, pixel_size: int, palette: np.ndarray | None,
             brightness: float = 0, contrast: float = 0, saturation: float = 1.0,
             dither: float = 0.0, erode_k: int = 0) -> np.ndarray:
