@@ -8,8 +8,8 @@ dialog overlays.
 
 ## Features
 
-- 18 retro color palettes
-- Adjustable pixel size, brightness, contrast, saturation, dithering, and erosion
+- Original-color mode with no palette quantization, plus 18 retro palettes
+- Adjustable 1–5 px pixel size, brightness, contrast, saturation, dithering, and erosion
 - CRT, glitch, palette-cycle, ghost, and dither-fade effects
 - Drag-and-drop image loading
 - Framed and raw PNG export

@@ -97,6 +97,7 @@ QLabel#badge {
 """
 
 DIALOG_STYLE_NAMES = ["8bit风", "16bit风", "复古RPG", "Win95", "终端"]
+NO_PALETTE = "原色（无调色板）"
 
 
 def np_to_qpixmap(arr: np.ndarray) -> QPixmap:
@@ -369,7 +370,7 @@ class MainWindow(QMainWindow):
         bl.addWidget(QLabel("SIZE"))
         size_row = QHBoxLayout()
         self.size_group = QButtonGroup(self)
-        for n in (2, 3, 4, 5):
+        for n in (1, 2, 3, 4, 5):
             b = QPushButton(f"{n}px")
             b.setCheckable(True)
             b.setChecked(n == self.pixel_size)
@@ -424,6 +425,19 @@ class MainWindow(QMainWindow):
         pl = pal.body_layout
         pal_grid = QGridLayout()
         self.pal_group = QButtonGroup(self)
+        original_btn = QPushButton(NO_PALETTE)
+        original_btn.setCheckable(True)
+        original_btn.setChecked(self.palette_name == NO_PALETTE)
+        original_btn.setIcon(QIcon(self._palette_icon([
+            (220, 48, 48), (240, 152, 48), (236, 220, 56),
+            (64, 184, 88), (48, 144, 220), (132, 80, 200),
+        ])))
+        original_btn.setIconSize(QSize(72, 12))
+        original_btn.setStyleSheet("text-align: left; padding-left: 6px;")
+        original_btn.clicked.connect(
+            lambda _=False: self._set_palette(NO_PALETTE))
+        self.pal_group.addButton(original_btn)
+        pal_grid.addWidget(original_btn, 0, 0, 1, 2)
         for i, (name, colors) in enumerate(PALETTES):
             b = QPushButton(name)
             b.setCheckable(True)
@@ -433,7 +447,7 @@ class MainWindow(QMainWindow):
             b.setStyleSheet("text-align: left; padding-left: 6px;")
             b.clicked.connect(lambda _=False, n=name: self._set_palette(n))
             self.pal_group.addButton(b)
-            pal_grid.addWidget(b, i // 2, i % 2)
+            pal_grid.addWidget(b, i // 2 + 1, i % 2)
         ps = QScrollArea(); ps.setWidgetResizable(True); ps.setFixedHeight(170); pw = QWidget(); pw.setLayout(pal_grid); ps.setWidget(pw); pl.addWidget(ps)
         grid.addWidget(pal, 1, 0)
 
@@ -553,6 +567,11 @@ class MainWindow(QMainWindow):
         self.palette_name = name
         self._schedule()
 
+    def _active_palette(self):
+        if self.palette_name == NO_PALETTE:
+            return None
+        return get_palette(self.palette_name)
+
     def _set_brightness(self, v):
         self.brightness = v
         self._schedule()
@@ -631,7 +650,7 @@ class MainWindow(QMainWindow):
             return
         QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
         try:
-            pal = get_palette(self.palette_name)
+            pal = self._active_palette()
             self.base = core.convert(
                 self.src_image, self.pixel_size, pal,
                 brightness=self.brightness, contrast=self.contrast,
@@ -662,8 +681,9 @@ class MainWindow(QMainWindow):
         if self.fx["crt"]:
             arr = core.fx_crt(arr, self.crt_spacing, self.crt_width, self.crt_shift)
         if self.fx["cycle"]:
-            arr = core.fx_palette_cycle(arr, get_palette(self.palette_name),
-                                        self.frame)
+            pal = self._active_palette()
+            if pal is not None:
+                arr = core.fx_palette_cycle(arr, pal, self.frame)
         if self.fx["ghost"]:
             arr = core.fx_ghost(arr, self.frame)
         if self.fx["dither"]:
@@ -706,7 +726,9 @@ class MainWindow(QMainWindow):
         if self.base is None:
             QMessageBox.information(self, "提示", "请先拖入一张图片")
             return
-        default = f"pixel_{self.pixel_size}px_{self.palette_name.replace(' ', '_')}.png"
+        palette_tag = ("original" if self.palette_name == NO_PALETTE
+                       else self.palette_name.replace(" ", "_"))
+        default = f"pixel_{self.pixel_size}px_{palette_tag}.png"
         path, _ = QFileDialog.getSaveFileName(self, "保存 PNG", default,
                                               "PNG 图片 (*.png)")
         if not path:
@@ -765,7 +787,9 @@ class MainWindow(QMainWindow):
             from PyQt6.QtWidgets import QMessageBox
             QMessageBox.information(self, "提示", "请先拖入一张图片")
             return
-        default = f"pixel_{self.pixel_size}px_{self.palette_name.replace(' ', '_')}_raw.png"
+        palette_tag = ("original" if self.palette_name == NO_PALETTE
+                       else self.palette_name.replace(" ", "_"))
+        default = f"pixel_{self.pixel_size}px_{palette_tag}_raw.png"
         from PyQt6.QtWidgets import QFileDialog
         path, _ = QFileDialog.getSaveFileName(self, "保存 PNG", default,
                                               "PNG 图片 (*.png)")
