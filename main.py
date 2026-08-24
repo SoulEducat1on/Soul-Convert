@@ -20,13 +20,18 @@ from PyQt6.QtGui import (QAction, QColor, QFont, QIcon, QImage, QKeySequence,
                          QPainter, QPixmap, QShortcut, QLinearGradient,
                          QPolygon)
 from PyQt6.QtWidgets import (QApplication, QScrollArea, QButtonGroup, QCheckBox, QComboBox,
-                             QFileDialog, QFrame, QGridLayout, QHBoxLayout,
+                             QColorDialog, QDialog, QFileDialog, QFrame, QGridLayout, QHBoxLayout,
                              QLabel, QLineEdit, QMainWindow, QMessageBox,
                              QPushButton, QSizePolicy, QSlider, QVBoxLayout,
                              QWidget)
 from PyQt6.QtCore import QPoint
 
 import core
+from dithering import (CROSS_PATTERN_5X5, MATRIX_PRESETS, DitherMode,
+                       DitherSettings, PaletteRamp, palette_endpoints,
+                       process_1bit, process_palette_dither)
+from matrix_io import MatrixLoadError, load_threshold_matrix
+from matrix_editor import MatrixEditorDialog
 from palettes import PALETTES, get_palette
 
 APP_QSS = """
@@ -98,6 +103,16 @@ QLabel#badge {
 
 DIALOG_STYLE_NAMES = ["8bit风", "16bit风", "复古RPG", "Win95", "终端"]
 NO_PALETTE = "原色（无调色板）"
+DEFAULT_CUSTOM_MATRIX = MATRIX_PRESETS[0]
+PROCESS_MODES = [
+    ("彩色像素", None),
+    ("Threshold / Quantize", DitherMode.THRESHOLD.value),
+    ("Bayer 2×2", DitherMode.BAYER_2X2.value),
+    ("Bayer 4×4", DitherMode.BAYER_4X4.value),
+    ("Bayer 8×8", DitherMode.BAYER_8X8.value),
+    ("Custom Matrix", DitherMode.ORDERED_CUSTOM.value),
+    ("Cross 5×5（1-bit）", DitherMode.PATTERN.value),
+]
 
 
 def np_to_qpixmap(arr: np.ndarray) -> QPixmap:
@@ -316,6 +331,20 @@ class MainWindow(QMainWindow):
 
         self.pixel_size = 3
         self.palette_name = "Sora"
+        self.dither_mode: DitherMode | None = None
+        self.bit_threshold = 50
+        self.bit_gamma = 100
+        self.bit_strength = 100
+        self.bit_invert = False
+        self.bit_output_levels: int | None = 2
+        self.active_output_color_count = 2
+        self.bit_palette_name: str | None = None
+        self.bit_custom_dark_color = (0, 0, 0)
+        self.bit_custom_light_color = (255, 255, 255)
+        self.bit_dark_color = (0, 0, 0)
+        self.bit_light_color = (255, 255, 255)
+        self.custom_matrix = DEFAULT_CUSTOM_MATRIX
+        self.loaded_custom_matrix = None
         self.brightness = 0
         self.contrast = 0
         self.saturation = 0          # slider -100..100 -> 1 + v/100
@@ -361,12 +390,14 @@ class MainWindow(QMainWindow):
         desktop = QWidget()
         desktop.setObjectName("desktop")
         grid = QGridLayout(desktop)
+        self.desktop_grid = grid
         grid.setContentsMargins(0, 0, 0, 0)
         grid.setSpacing(10)
 
         # --- Pixel.exe panel (size / adjust / fx)
         px = Panel("Pixel.exe")
         bl = px.body_layout
+        bl.setSpacing(3)
         bl.addWidget(QLabel("SIZE"))
         size_row = QHBoxLayout()
         self.size_group = QButtonGroup(self)
@@ -379,6 +410,15 @@ class MainWindow(QMainWindow):
             size_row.addWidget(b)
         bl.addLayout(size_row)
 
+        mode_row = QHBoxLayout()
+        mode_row.addWidget(QLabel("MODE"))
+        self.mode_combo = QComboBox()
+        for label, value in PROCESS_MODES:
+            self.mode_combo.addItem(label, value)
+        self.mode_combo.currentIndexChanged.connect(self._set_processing_mode)
+        mode_row.addWidget(self.mode_combo, 1)
+        bl.addLayout(mode_row)
+
         self.adjust_btn = QPushButton("ADJUST  ▾")
         self.adjust_btn.setCheckable(True)
         self.adjust_btn.setChecked(True)
@@ -389,11 +429,98 @@ class MainWindow(QMainWindow):
         al = QVBoxLayout(self.adjust_body)
         al.setContentsMargins(0, 0, 0, 0)
         al.setSpacing(4)
-        self._slider(al, "亮度", -100, 100, 0, self._set_brightness)
-        self._slider(al, "对比度", -100, 100, 0, self._set_contrast)
-        self._slider(al, "饱和度", -100, 100, 0, self._set_saturation)
-        self._slider(al, "抖动", 0, 100, 0, self._set_dither)
-        self._slider(al, "侵蚀", 0, 10, 0, self._set_erode)
+        self.brightness_slider = self._slider(
+            al, "亮度", -100, 100, 0, self._set_brightness)
+        self.contrast_slider = self._slider(
+            al, "对比度", -100, 100, 0, self._set_contrast)
+        self.saturation_slider = self._slider(
+            al, "饱和度", -100, 100, 0, self._set_saturation)
+        self.palette_dither_slider = self._slider(
+            al, "抖动", 0, 100, 0, self._set_dither)
+        self.erode_slider = self._slider(
+            al, "侵蚀", 0, 10, 0, self._set_erode)
+
+        self.bit_body = QWidget()
+        bit_layout = QVBoxLayout(self.bit_body)
+        bit_layout.setContentsMargins(0, 4, 0, 0)
+        bit_layout.setSpacing(2)
+        bit_layout.addWidget(QLabel("DITHER / QUANTIZE"))
+        self.bit_threshold_slider = self._slider(
+            bit_layout, "阈值", 0, 100, self.bit_threshold,
+            self._set_bit_threshold, lambda v: f"{v / 100:.2f}")
+        self.bit_gamma_slider = self._slider(
+            bit_layout, "Gamma", 25, 300, self.bit_gamma,
+            self._set_bit_gamma, lambda v: f"{v / 100:.2f}")
+        self.bit_strength_slider = self._slider(
+            bit_layout, "强度", 0, 100, self.bit_strength,
+            self._set_bit_strength, lambda v: f"{v / 100:.2f}")
+        self.bit_invert_check = QCheckBox("反相（黑 ↔ 白）")
+        self.bit_invert_check.toggled.connect(self._set_bit_invert)
+        bit_layout.addWidget(self.bit_invert_check)
+
+        source_row = QHBoxLayout()
+        source_row.addWidget(QLabel("双色来源"))
+        self.bit_palette_combo = QComboBox()
+        self.bit_palette_combo.addItem("自定义双色", None)
+        for name, _colors in PALETTES:
+            self.bit_palette_combo.addItem(name, name)
+        self.bit_palette_combo.currentIndexChanged.connect(
+            self._set_bit_palette)
+        source_row.addWidget(self.bit_palette_combo, 1)
+        bit_layout.addLayout(source_row)
+
+        levels_row = QHBoxLayout()
+        levels_row.addWidget(QLabel("输出色阶"))
+        self.output_levels_combo = QComboBox()
+        self.output_levels_combo.addItem("2 色（1-bit）", 2)
+        self.output_levels_combo.addItem("4 色", 4)
+        self.output_levels_combo.addItem("8 色", 8)
+        self.output_levels_combo.addItem("完整调色板", "all")
+        self.output_levels_combo.currentIndexChanged.connect(
+            self._set_output_levels)
+        self.output_levels_combo.setEnabled(False)
+        levels_row.addWidget(self.output_levels_combo, 1)
+        bit_layout.addLayout(levels_row)
+
+        color_row = QHBoxLayout()
+        color_row.addWidget(QLabel("端点色"))
+        self.bit_dark_btn = QPushButton()
+        self.bit_dark_btn.clicked.connect(
+            lambda: self._choose_bit_color("dark"))
+        color_row.addWidget(self.bit_dark_btn, 1)
+        self.bit_light_btn = QPushButton()
+        self.bit_light_btn.clicked.connect(
+            lambda: self._choose_bit_color("light"))
+        color_row.addWidget(self.bit_light_btn, 1)
+        bit_layout.addLayout(color_row)
+        self._refresh_bit_color_buttons()
+
+        self.matrix_body = QWidget()
+        matrix_layout = QVBoxLayout(self.matrix_body)
+        matrix_layout.setContentsMargins(0, 0, 0, 0)
+        matrix_layout.setSpacing(2)
+        self.matrix_preset_combo = QComboBox()
+        for index, matrix in enumerate(MATRIX_PRESETS):
+            self.matrix_preset_combo.addItem(matrix.name, index)
+        self.matrix_preset_combo.currentIndexChanged.connect(
+            self._set_matrix_preset)
+        matrix_layout.addWidget(self.matrix_preset_combo)
+        matrix_info_row = QHBoxLayout()
+        self.matrix_name_label = QLabel()
+        self.matrix_name_label.setWordWrap(True)
+        matrix_info_row.addWidget(self.matrix_name_label, 1)
+        self.matrix_edit_btn = QPushButton("编辑…")
+        self.matrix_edit_btn.clicked.connect(self._open_matrix_editor)
+        matrix_info_row.addWidget(self.matrix_edit_btn)
+        self.matrix_load_btn = QPushButton("加载…")
+        self.matrix_load_btn.clicked.connect(self._load_custom_matrix)
+        matrix_info_row.addWidget(self.matrix_load_btn)
+        matrix_layout.addLayout(matrix_info_row)
+        self._refresh_custom_matrix_label()
+        self.matrix_body.setVisible(False)
+        bit_layout.addWidget(self.matrix_body)
+        self.bit_body.setVisible(False)
+        al.addWidget(self.bit_body)
         bl.addWidget(self.adjust_body)
 
         bl.addWidget(QLabel("FX"))
@@ -422,6 +549,7 @@ class MainWindow(QMainWindow):
 
         # --- palette panel
         pal = Panel("调色板")
+        self.palette_panel = pal
         pl = pal.body_layout
         pal_grid = QGridLayout()
         self.pal_group = QButtonGroup(self)
@@ -453,6 +581,7 @@ class MainWindow(QMainWindow):
 
         # --- dialog panel
         dlg = Panel("对话框")
+        self.dialog_panel = dlg
         dl = dlg.body_layout
         self.dlg_check = QCheckBox("ON / OFF")
         self.dlg_check.toggled.connect(self._set_dlg_enabled)
@@ -487,6 +616,7 @@ class MainWindow(QMainWindow):
 
         # --- preview panel
         prev = Panel("预览")
+        self.preview_panel = prev
         vl = prev.body_layout
         self.preview = PreviewArea()
         self.preview.open_requested.connect(self._open_file)
@@ -528,7 +658,8 @@ class MainWindow(QMainWindow):
 
         self.setCentralWidget(central)
 
-    def _slider(self, layout, label, lo, hi, val, slot):
+    def _slider(self, layout, label, lo, hi, val, slot, display=None):
+        display = display or str
         row = QHBoxLayout()
         lab = QLabel(label)
         lab.setFixedWidth(46)
@@ -537,13 +668,15 @@ class MainWindow(QMainWindow):
         s.setRange(lo, hi)
         s.setValue(val)
         row.addWidget(s, 1)
-        val_lab = QLabel(str(val))
+        val_lab = QLabel(display(val))
         val_lab.setFixedWidth(34)
         val_lab.setAlignment(Qt.AlignmentFlag.AlignRight)
         row.addWidget(val_lab)
-        s.valueChanged.connect(lambda v, vl=val_lab: vl.setText(str(v)))
+        s.valueChanged.connect(
+            lambda v, vl=val_lab, fmt=display: vl.setText(fmt(v)))
         s.valueChanged.connect(slot)
         layout.addLayout(row)
+        return s
 
     @staticmethod
     def _palette_icon(colors) -> QPixmap:
@@ -567,8 +700,30 @@ class MainWindow(QMainWindow):
         self.palette_name = name
         self._schedule()
 
+    def _set_processing_mode(self, index):
+        value = self.mode_combo.itemData(index)
+        self.dither_mode = DitherMode(value) if value else None
+        one_bit = self.dither_mode is not None
+        self.bit_body.setVisible(one_bit)
+        self.matrix_body.setVisible(
+            self.dither_mode == DitherMode.ORDERED_CUSTOM)
+        self._refresh_output_level_state()
+        self.saturation_slider.setEnabled(not one_bit)
+        self.palette_dither_slider.setEnabled(not one_bit)
+        self.erode_slider.setEnabled(not one_bit)
+        self.palette_panel.setVisible(not one_bit)
+        self.desktop_grid.removeWidget(self.dialog_panel)
+        self.desktop_grid.removeWidget(self.preview_panel)
+        if one_bit:
+            self.desktop_grid.addWidget(self.dialog_panel, 1, 0)
+            self.desktop_grid.addWidget(self.preview_panel, 0, 1, 2, 1)
+        else:
+            self.desktop_grid.addWidget(self.dialog_panel, 2, 0)
+            self.desktop_grid.addWidget(self.preview_panel, 0, 1, 3, 1)
+        self._schedule()
+
     def _active_palette(self):
-        if self.palette_name == NO_PALETTE:
+        if self.dither_mode is not None or self.palette_name == NO_PALETTE:
             return None
         return get_palette(self.palette_name)
 
@@ -590,6 +745,156 @@ class MainWindow(QMainWindow):
 
     def _set_erode(self, v):
         self.erode_k = v
+        self._schedule()
+
+    def _set_bit_threshold(self, v):
+        self.bit_threshold = v
+        self._schedule()
+
+    def _set_bit_gamma(self, v):
+        self.bit_gamma = v
+        self._schedule()
+
+    def _set_bit_strength(self, v):
+        self.bit_strength = v
+        self._schedule()
+
+    def _set_bit_invert(self, on):
+        self.bit_invert = on
+        self._schedule()
+
+    @staticmethod
+    def _color_hex(color):
+        return "#%02X%02X%02X" % color
+
+    def _refresh_bit_color_buttons(self):
+        for button, label, color in (
+                (self.bit_dark_btn, "深", self.bit_dark_color),
+                (self.bit_light_btn, "浅", self.bit_light_color)):
+            bg = self._color_hex(color)
+            luminance = 0.299 * color[0] + 0.587 * color[1] + 0.114 * color[2]
+            fg = "#ffffff" if luminance < 128 else "#000000"
+            button.setText(f"{label} {bg}")
+            button.setStyleSheet(f"background: {bg}; color: {fg};")
+
+    def _set_bit_palette(self, index):
+        self.bit_palette_name = self.bit_palette_combo.itemData(index)
+        if self.bit_palette_name is None:
+            self.bit_dark_color = self.bit_custom_dark_color
+            self.bit_light_color = self.bit_custom_light_color
+        else:
+            self.bit_dark_color, self.bit_light_color = palette_endpoints(
+                get_palette(self.bit_palette_name))
+        self._refresh_output_level_state()
+        self._refresh_bit_color_buttons()
+        self._schedule()
+
+    def _set_output_levels(self, index):
+        value = self.output_levels_combo.itemData(index)
+        self.bit_output_levels = None if value == "all" else int(value)
+        self._schedule()
+
+    def _refresh_output_level_state(self):
+        enabled = (self.bit_palette_name is not None
+                   and self.dither_mode != DitherMode.PATTERN)
+        self.output_levels_combo.setEnabled(enabled)
+        if not enabled and self.bit_output_levels != 2:
+            self.bit_output_levels = 2
+            self.output_levels_combo.blockSignals(True)
+            self.output_levels_combo.setCurrentIndex(0)
+            self.output_levels_combo.blockSignals(False)
+
+    def _choose_bit_color(self, target):
+        current = (self.bit_dark_color if target == "dark"
+                   else self.bit_light_color)
+        title = "选择深色" if target == "dark" else "选择浅色"
+        color = QColorDialog.getColor(QColor(*current), self, title)
+        if not color.isValid():
+            return
+        value = (color.red(), color.green(), color.blue())
+        if self.bit_palette_name is not None:
+            self.bit_custom_dark_color = self.bit_dark_color
+            self.bit_custom_light_color = self.bit_light_color
+            self.bit_palette_name = None
+            self.bit_palette_combo.blockSignals(True)
+            self.bit_palette_combo.setCurrentIndex(0)
+            self.bit_palette_combo.blockSignals(False)
+            self._refresh_output_level_state()
+        if target == "dark":
+            self.bit_custom_dark_color = value
+        else:
+            self.bit_custom_light_color = value
+        self.bit_dark_color = self.bit_custom_dark_color
+        self.bit_light_color = self.bit_custom_light_color
+        self._refresh_bit_color_buttons()
+        self._schedule()
+
+    def _set_matrix_preset(self, index):
+        data = self.matrix_preset_combo.itemData(index)
+        if isinstance(data, int):
+            self.custom_matrix = MATRIX_PRESETS[data]
+        elif data == "loaded" and self.loaded_custom_matrix is not None:
+            self.custom_matrix = self.loaded_custom_matrix
+        else:
+            return
+        self._refresh_custom_matrix_label()
+        self._schedule()
+
+    def _refresh_custom_matrix_label(self):
+        matrix = self.custom_matrix
+        self.matrix_name_label.setText(
+            f"{matrix.name} · {matrix.width}×{matrix.height}")
+
+    def _load_custom_matrix(self):
+        path, _ = QFileDialog.getOpenFileName(
+            self, "加载 Threshold Matrix", "", "JSON 文件 (*.json)")
+        if not path:
+            return
+        try:
+            matrix = load_threshold_matrix(path)
+        except MatrixLoadError as exc:
+            QMessageBox.warning(
+                self, "Matrix 格式错误", f"无法加载 Threshold Matrix：\n{exc}")
+            return
+        self._activate_custom_matrix(matrix, "已加载")
+
+    def _activate_custom_matrix(self, matrix, prefix="已编辑"):
+        self.loaded_custom_matrix = matrix
+        self.custom_matrix = matrix
+        loaded_index = self.matrix_preset_combo.findData("loaded")
+        label = f"{prefix}：{matrix.name}"
+        self.matrix_preset_combo.blockSignals(True)
+        if loaded_index < 0:
+            self.matrix_preset_combo.addItem(label, "loaded")
+            loaded_index = self.matrix_preset_combo.count() - 1
+        else:
+            self.matrix_preset_combo.setItemText(loaded_index, label)
+        self.matrix_preset_combo.setCurrentIndex(loaded_index)
+        self.matrix_preset_combo.blockSignals(False)
+        self._refresh_custom_matrix_label()
+        self._schedule()
+
+    def _open_matrix_editor(self):
+        original_matrix = self.custom_matrix
+        original_loaded = self.loaded_custom_matrix
+        original_index = self.matrix_preset_combo.currentIndex()
+        original_label = self.matrix_preset_combo.itemText(original_index)
+        dialog = MatrixEditorDialog(original_matrix, self)
+        dialog.matrix_changed.connect(self._activate_custom_matrix)
+        accepted = dialog.exec() == QDialog.DialogCode.Accepted
+        if accepted:
+            return
+        self.custom_matrix = original_matrix
+        self.loaded_custom_matrix = original_loaded
+        self.matrix_preset_combo.blockSignals(True)
+        loaded_index = self.matrix_preset_combo.findData("loaded")
+        if original_loaded is None and loaded_index >= 0:
+            self.matrix_preset_combo.removeItem(loaded_index)
+        elif original_loaded is not None and loaded_index >= 0:
+            self.matrix_preset_combo.setItemText(loaded_index, original_label)
+        self.matrix_preset_combo.setCurrentIndex(original_index)
+        self.matrix_preset_combo.blockSignals(False)
+        self._refresh_custom_matrix_label()
         self._schedule()
 
     def _set_fx(self, key, on):
@@ -650,17 +955,72 @@ class MainWindow(QMainWindow):
             return
         QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
         try:
-            pal = self._active_palette()
-            self.base = core.convert(
-                self.src_image, self.pixel_size, pal,
-                brightness=self.brightness, contrast=self.contrast,
-                saturation=1 + self.saturation / 100.0,
-                dither=self.dither / 100.0, erode_k=self.erode_k)
+            if self.dither_mode is None:
+                pal = self._active_palette()
+                self.base = core.convert(
+                    self.src_image, self.pixel_size, pal,
+                    brightness=self.brightness, contrast=self.contrast,
+                    saturation=1 + self.saturation / 100.0,
+                    dither=self.dither / 100.0, erode_k=self.erode_k)
+            else:
+                contrast = (
+                    1 + self.contrast / 100.0
+                    if self.contrast < 0
+                    else 1 + 3 * self.contrast / 100.0
+                )
+                settings = DitherSettings(
+                    mode=self.dither_mode,
+                    pixel_size=self.pixel_size,
+                    threshold=self.bit_threshold / 100.0,
+                    brightness=self.brightness / 100.0,
+                    contrast=contrast,
+                    gamma=self.bit_gamma / 100.0,
+                    dither_strength=self.bit_strength / 100.0,
+                    invert=self.bit_invert,
+                    dark_color=self.bit_dark_color,
+                    light_color=self.bit_light_color,
+                    threshold_matrix=(
+                        self.custom_matrix
+                        if self.dither_mode == DitherMode.ORDERED_CUSTOM
+                        else None
+                    ),
+                    pattern_set=(CROSS_PATTERN_5X5
+                                 if self.dither_mode == DitherMode.PATTERN
+                                 else None),
+                )
+                palette_ramp = None
+                if self.bit_palette_name is not None:
+                    palette_ramp = PaletteRamp.from_palette(
+                        self.bit_palette_name,
+                        get_palette(self.bit_palette_name),
+                        self.bit_output_levels,
+                    )
+                self.active_output_color_count = (
+                    palette_ramp.count if palette_ramp is not None else 2)
+                if palette_ramp is not None and palette_ramp.count > 2:
+                    self.base = process_palette_dither(
+                        self.src_image, settings, palette_ramp)
+                else:
+                    self.base = process_1bit(self.src_image, settings)
             self.frame = 0
             self._show_base()
         finally:
             QApplication.restoreOverrideCursor()
-        self.badge.setText(f"{self.pixel_size}px / {self.palette_name}")
+        mode = (
+            self.palette_name
+            if self.dither_mode is None
+            else (
+                CROSS_PATTERN_5X5.name
+                if self.dither_mode == DitherMode.PATTERN
+                else (self.custom_matrix.name
+                      if self.dither_mode == DitherMode.ORDERED_CUSTOM
+                      else self.dither_mode.value.replace("_", " "))
+            )
+        )
+        if self.dither_mode is not None and self.bit_palette_name is not None:
+            mode += (f" / {self.bit_palette_name} "
+                     f"{self.active_output_color_count}色")
+        self.badge.setText(f"{self.pixel_size}px / {mode}")
 
     def _show_base(self):
         if self.base is not None:
@@ -695,6 +1055,33 @@ class MainWindow(QMainWindow):
 
     # ------------------------------------------------------------ io
 
+    def _export_tag(self):
+        if self.dither_mode is not None:
+            if self.dither_mode == DitherMode.PATTERN:
+                base = "pattern_cross_5x5"
+            elif self.dither_mode == DitherMode.ORDERED_CUSTOM:
+                safe_name = "".join(
+                    char.lower() if char.isalnum() else "_"
+                    for char in self.custom_matrix.name
+                ).strip("_")
+                base = f"custom_{safe_name or 'matrix'}"
+            else:
+                base = self.dither_mode.value
+            if self.bit_palette_name is not None:
+                palette_name = "".join(
+                    char.lower() if char.isalnum() else "_"
+                    for char in self.bit_palette_name
+                ).strip("_")
+                count = PaletteRamp.from_palette(
+                    self.bit_palette_name,
+                    get_palette(self.bit_palette_name),
+                    self.bit_output_levels,
+                ).count
+                base += f"_{palette_name}_{count}c"
+            return base
+        return ("original" if self.palette_name == NO_PALETTE
+                else self.palette_name.replace(" ", "_"))
+
     def _open_file(self):
         path, _ = QFileDialog.getOpenFileName(
             self, "选择图片", "", "图片文件 (*.png *.jpg *.jpeg *.bmp *.gif *.webp)")
@@ -726,9 +1113,7 @@ class MainWindow(QMainWindow):
         if self.base is None:
             QMessageBox.information(self, "提示", "请先拖入一张图片")
             return
-        palette_tag = ("original" if self.palette_name == NO_PALETTE
-                       else self.palette_name.replace(" ", "_"))
-        default = f"pixel_{self.pixel_size}px_{palette_tag}.png"
+        default = f"pixel_{self.pixel_size}px_{self._export_tag()}.png"
         path, _ = QFileDialog.getSaveFileName(self, "保存 PNG", default,
                                               "PNG 图片 (*.png)")
         if not path:
@@ -787,9 +1172,7 @@ class MainWindow(QMainWindow):
             from PyQt6.QtWidgets import QMessageBox
             QMessageBox.information(self, "提示", "请先拖入一张图片")
             return
-        palette_tag = ("original" if self.palette_name == NO_PALETTE
-                       else self.palette_name.replace(" ", "_"))
-        default = f"pixel_{self.pixel_size}px_{palette_tag}_raw.png"
+        default = f"pixel_{self.pixel_size}px_{self._export_tag()}_raw.png"
         from PyQt6.QtWidgets import QFileDialog
         path, _ = QFileDialog.getSaveFileName(self, "保存 PNG", default,
                                               "PNG 图片 (*.png)")
